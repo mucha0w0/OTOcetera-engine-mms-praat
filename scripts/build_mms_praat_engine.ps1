@@ -1,4 +1,4 @@
-# MMS+Praat エンジン（otocetera.mms.praat）のランタイム・モデル取得と
+﻿# MMS+Praat エンジン（otocetera.mms.praat）のランタイム・モデル取得と
 # .otcex 梱包。OTOcetera-engine-mms-praat リポジトリのビルドスクリプト。
 # エンジン一式（.otcex の中身）はリポジトリ直下の engine/ にある。
 #
