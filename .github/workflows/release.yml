@@ -1,0 +1,72 @@
+# v<version> タグで .otcex をビルドし、GitHub Release へ添付する。
+# engine/manifest.json の version とタグが一致しない場合は失敗する。
+#
+# 注意: このファイルは Muse の GitHub App では push できない（403）。
+# ユーザーの PC 経由または GitHub Web UI でコミットすること。
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches manifest version
+        shell: powershell
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $manifest = Get-Content engine/manifest.json -Raw -Encoding UTF8 | ConvertFrom-Json
+          $expected = "v$($manifest.version)"
+          if ($tag -ne $expected) {
+            throw "Tag $tag does not match manifest version ($expected). Bump engine/manifest.json or retag."
+          }
+          Write-Host "Tag $tag matches manifest version $($manifest.version)."
+
+      - name: Run unit tests (equivalence test skips without the main repo)
+        shell: powershell
+        run: |
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { throw "Unit tests failed." }
+
+      # ランタイム（python.zip）とモデル（約1.2GB）の取得をキャッシュする。
+      # キーはビルドスクリプトと engine/ の内容で決まるため、依存の版や
+      # モデル取得元を変えたらキャッシュは作り直される。
+      # TODO: モデル SHA256 をビルドスクリプトへ固定したら、キャッシュキーにも
+      # そのハッシュが含まれることを確認する（スクリプトのハッシュで足りる）。
+      - name: Cache runtime and model
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/otocetera-mms-praat-build
+          key: otocetera-mms-praat-${{ hashFiles('scripts/build_mms_praat_engine.ps1', 'engine/**') }}
+          # restore-keys は付けない。部分一致で古い python.zip / model.pt を
+          # 復元すると -ReuseRuntime が古いランタイムをそのまま使うため。
+
+      - name: Build .otcex
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          .\scripts\build_mms_praat_engine.ps1 `
+            -CacheDir "$env:RUNNER_TEMP\otocetera-mms-praat-build" `
+            -OutputDir dist `
+            -ReuseRuntime
+          if ($LASTEXITCODE -ne 0) { throw "Build failed." }
+          Get-Item dist\otocetera.mms.praat.otcex | Format-List Name, Length
+
+      - name: Publish release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME `
+            dist\otocetera.mms.praat.otcex `
+            --title $env:GITHUB_REF_NAME `
+            --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "Release creation failed." }
