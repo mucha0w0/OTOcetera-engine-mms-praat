@@ -89,7 +89,7 @@ function Install-EmbedPython {
     $zip = Join-Path $CacheDir "python-$PythonVersion-embed-amd64.zip"
     if (-not (Test-Path $zip)) {
         $url = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
-        Invoke-Native { curl.exe -L --fail --retry 5 --retry-delay 2 -o $zip $url } "Python をダウンロードできませんでした。"
+        Invoke-Native { curl.exe --ssl-no-revoke -L --fail --retry 5 --retry-delay 2 -o $zip $url } "Python をダウンロードできませんでした。"
     }
     Expand-Archive -Path $zip -DestinationPath $Destination -Force
 
@@ -108,7 +108,7 @@ function Install-EmbedPython {
     $python = Join-Path $Destination "python.exe"
     $getPip = Join-Path $CacheDir "get-pip.py"
     if (-not (Test-Path $getPip)) {
-        Invoke-Native { curl.exe -L --fail --retry 5 --retry-delay 2 -o $getPip "https://bootstrap.pypa.io/get-pip.py" } "pip をダウンロードできませんでした。"
+        Invoke-Native { curl.exe --ssl-no-revoke -L --fail --retry 5 --retry-delay 2 -o $getPip "https://bootstrap.pypa.io/get-pip.py" } "pip をダウンロードできませんでした。"
     }
 
     $savedPath = $env:PYTHONPATH
@@ -174,7 +174,7 @@ function Get-Model {
     }
     else {
         $partial = "$Destination.partial"
-        Invoke-Native { curl.exe -L --fail --retry 5 --retry-delay 2 -o $partial $ModelUrl } "モデルをダウンロードできませんでした。"
+        Invoke-Native { curl.exe --ssl-no-revoke -L --fail --retry 5 --retry-delay 2 -o $partial $ModelUrl } "モデルをダウンロードできませんでした。"
         Move-Item $partial $Destination -Force
     }
     $size = (Get-Item $Destination).Length
