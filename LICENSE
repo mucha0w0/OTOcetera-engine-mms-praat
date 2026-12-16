@@ -1,0 +1,30 @@
+OTOcetera-engine-mms-praat (the "MMS+Praat" analysis engine,
+id: otocetera.mms.praat) is free software: you can redistribute
+it and/or modify it under the terms of the GNU General Public
+License as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version.
+
+SPDX-License-Identifier: GPL-3.0-or-later
+
+The full text of the GNU General Public License version 3 is
+available at:
+
+    https://www.gnu.org/licenses/gpl-3.0.txt
+
+Scope: this license applies to the engine's own code in this
+repository (engine/, scripts/, tests/) and to the corresponding
+source of the distributed .otcex package. It does not apply to
+the bundled MMS model weights (CC-BY-NC 4.0) or to the bundled
+third-party runtime components; see NOTICE for those.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License for more details.
+
+Note: this file states the license name, its canonical URL, and
+the scope of application. Before the first public release,
+replace this note with the verbatim full text of GPL-3.0 from
+the URL above (keeping the application notice and scope above
+it), so that the repository and the .otcex package carry the
+complete license text.

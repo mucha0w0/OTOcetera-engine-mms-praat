@@ -1,0 +1,338 @@
+"""MMS+Praat エンジン（otocetera.mms.praat）のブートストラップ。
+
+本体の標準ランタイム（manifest の ``{python}``）で起動され、同梱の
+``python.zip``（torch / torchaudio / Parselmouth 入り埋め込み Python）を
+初回だけ ``runtime/`` へ展開してから、その Python で ``engine.py`` を
+子プロセス起動し、stdin / stdout を行単位で素通し中継する。
+
+展開済みの ``runtime/python.exe`` は導入時の検証（zip 内に実在する
+ファイルしか ``command`` 先頭に書けない）を通らないため、この起動役が
+必要になる（ENGINE_API.md §4.2）。標準ライブラリだけで書いてあり、
+numpy にも依存しない。プロトコルの解釈はしない（中継のみ）。
+ログと進捗は stderr へ出す。stdout はプロトコル専用。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import zipfile
+from collections.abc import Callable
+from pathlib import Path
+
+ENGINE_DIR = Path(__file__).resolve().parent
+_RUNTIME_NAME = "runtime"
+_ARCHIVE_NAME = "python.zip"
+_EXE_NAME = "python.exe"
+# 展開ロックがこの秒数更新されなければ、持ち主は死んだものとして奪う。
+_LOCK_STALE_SECONDS = 120.0
+_LOCK_WAIT_SECONDS = 900.0
+# stdin が閉じたあと、子が自分で終わるのを待つ猶予。
+_CHILD_EXIT_GRACE_SECONDS = 10.0
+
+
+class BootstrapError(Exception):
+    """ランタイムを用意できない（python.zip 欠落・破損など）。"""
+
+
+def _log(message: str) -> None:
+    print(f"[otocetera.mms.praat] {message}", file=sys.stderr, flush=True)
+
+
+def _extract(
+    archive: Path,
+    dest: Path,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> None:
+    """zip を dest へ展開する。dest の外へ出るエントリは拒否する。"""
+    root = dest.resolve()
+    with zipfile.ZipFile(archive) as handle:
+        infos = [info for info in handle.infolist() if info.filename.replace("\\", "/").strip("/")]
+        total = sum(info.file_size for info in infos)
+        done = 0
+        for info in infos:
+            name = info.filename.replace("\\", "/")
+            if name.endswith("/"):
+                continue
+            parts = [part for part in name.split("/") if part]
+            if not parts or any(part in {".", ".."} for part in parts):
+                raise BootstrapError(f"不正なパスを含む zip です: {info.filename}")
+            # 絶対パス・ドライブレター（C:...）は parts に残るのでここで弾く。
+            if name.startswith("/") or (len(parts[0]) >= 2 and parts[0][1] == ":"):
+                raise BootstrapError(f"不正なパスを含む zip です: {info.filename}")
+            # シンボリックリンクのエントリは展開先の外を指し得るので拒否する。
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise BootstrapError(f"リンクを含む zip です: {info.filename}")
+            target = root.joinpath(*parts).resolve()
+            if root != target and root not in target.parents:
+                raise BootstrapError(f"展開先の外へ出るパスです: {info.filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with handle.open(info, "r") as src, target.open("wb") as out:
+                shutil.copyfileobj(src, out)
+            done += info.file_size
+            if on_progress is not None:
+                on_progress(done, total)
+
+
+class _ExtractLock:
+    """展開の排他。ロックフォルダの作成が原子的なことを使う。
+
+    展開中は touch() で更新時刻を進め、途中終了した持ち主のロックは
+    _LOCK_STALE_SECONDS 経過後に奪えるようにする。
+    """
+
+    def __init__(self, root: Path) -> None:
+        self._path = root / ".runtime-extract.lock"
+        self._held = False
+
+    def acquire(self) -> None:
+        deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+        while True:
+            try:
+                self._path.mkdir()
+            except FileExistsError:
+                try:
+                    age = time.time() - self._path.stat().st_mtime
+                except OSError:
+                    continue
+                if age > _LOCK_STALE_SECONDS:
+                    shutil.rmtree(self._path, ignore_errors=True)
+                    continue
+                if time.monotonic() > deadline:
+                    raise BootstrapError("ランタイムの展開待ちが長すぎます。") from None
+                time.sleep(0.5)
+            else:
+                self._held = True
+                return
+
+    def touch(self) -> None:
+        if self._held:
+            try:
+                os.utime(self._path)
+            except OSError:
+                pass
+
+    def release(self) -> None:
+        if self._held:
+            self._held = False
+            shutil.rmtree(self._path, ignore_errors=True)
+
+
+def prepare_runtime(root: Path) -> Path:
+    """python.zip を runtime/ へ展開し、python.exe を返す。
+
+    展開済みなら再利用する。展開は一時フォルダへ行い、完成してから
+    rename するので、途中終了で壊れた runtime/ が残らない。
+    """
+    root = root.resolve()
+    runtime = root / _RUNTIME_NAME
+    exe = runtime / _EXE_NAME
+    if exe.is_file():
+        return exe
+    archive = root / _ARCHIVE_NAME
+    if not archive.is_file():
+        raise BootstrapError("同梱ランタイム（python.zip）が見つかりません。エンジンを再導入してください。")
+
+    lock = _ExtractLock(root)
+    lock.acquire()
+    tmp: Path | None = None
+    try:
+        # ロック待ちのあいだに他プロセスが展開を終えているかもしれない。
+        if exe.is_file():
+            return exe
+        tmp = Path(tempfile.mkdtemp(prefix=".runtime-tmp-", dir=root))
+        last_report = 0.0
+
+        def on_progress(done: int, total: int) -> None:
+            nonlocal last_report
+            lock.touch()
+            now = time.monotonic()
+            if total > 0 and (now - last_report >= 2.0 or done >= total):
+                last_report = now
+                _log(f"ランタイムを展開しています（{done * 100 // total}%）")
+
+        _log("ランタイムを展開しています（初回のみ）")
+        try:
+            _extract(archive, tmp, on_progress)
+        except BootstrapError:
+            raise
+        except Exception as error:
+            raise BootstrapError(
+                "同梱ランタイム（python.zip）を展開できませんでした。エンジンを再導入してください。"
+            ) from error
+        if not (tmp / _EXE_NAME).is_file():
+            raise BootstrapError("同梱ランタイムの形が想定と違います。エンジンを再導入してください。")
+
+        if runtime.exists():
+            # python.exe の無い壊れた runtime/ が残っている場合。退避してから
+            # 置き換え、失敗したら戻す。
+            aside = Path(tempfile.mkdtemp(prefix=".runtime-old-", dir=root))
+            aside.rmdir()
+            os.replace(runtime, aside)
+            try:
+                os.replace(tmp, runtime)
+            except OSError:
+                os.replace(aside, runtime)
+                raise
+            tmp = None
+            shutil.rmtree(aside, ignore_errors=True)
+        else:
+            os.replace(tmp, runtime)
+            tmp = None
+        _log("ランタイムの展開が終わりました")
+        return exe
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+        lock.release()
+
+
+def _child_env(root: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    # 本体は PYTHONPATH を渡さない。エンジンフォルダ内のモジュール
+    # （precision 等のフラット配置）を同梱 Python から読めるよう、
+    # ここでエンジンフォルダだけを指す。
+    env["PYTHONPATH"] = str(root)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    env["TQDM_DISABLE"] = "1"
+    # モデルはエンジンフォルダ内の hub/checkpoints/model.pt を読む。
+    env["TORCH_HOME"] = str(root)
+    return env
+
+
+def _pump(src, dst, close_dst: bool = False) -> None:
+    """行単位で素通しする。close_dst のときは src の EOF で dst を閉じる。"""
+    try:
+        for line in src:
+            dst.write(line)
+            dst.flush()
+    except (OSError, ValueError):
+        pass
+    finally:
+        if close_dst:
+            try:
+                dst.close()
+            except (OSError, ValueError):
+                pass
+
+
+def relay(proc: subprocess.Popen, stdin, stdout, stderr) -> int:
+    """子プロセスと stdin / stdout / stderr を中継し、終了コードを返す。
+
+    - 本体が stdin を閉じたら子の stdin も閉じ、猶予内に終わらなければ
+      子を終了させる（キャンセル・本体終了の伝播）。
+    - 子が先に終わったら、本体の stdin が開いたままでもすぐ戻る。
+    """
+    stdin_done = threading.Event()
+
+    def pump_stdin() -> None:
+        _pump(stdin, proc.stdin, close_dst=True)
+        stdin_done.set()
+
+    out_threads = [
+        threading.Thread(target=_pump, args=(proc.stdout, stdout), daemon=True),
+        threading.Thread(target=_pump, args=(proc.stderr, stderr), daemon=True),
+    ]
+    threading.Thread(target=pump_stdin, daemon=True).start()
+    for thread in out_threads:
+        thread.start()
+
+    def finish(code: int) -> int:
+        # 子の最後の出力（result / error 行）を取りこぼさないよう、
+        # stdout / stderr の中継が EOF まで終わるのを待つ。本体の
+        # shutdown 待ち（5秒）に収まるよう、合計で打ち切る。
+        deadline = time.monotonic() + 2.0
+        for thread in out_threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        return code
+
+    while True:
+        try:
+            return finish(proc.wait(timeout=0.2))
+        except subprocess.TimeoutExpired:
+            pass
+        if stdin_done.is_set():
+            try:
+                return finish(proc.wait(timeout=_CHILD_EXIT_GRACE_SECONDS))
+            except subprocess.TimeoutExpired:
+                _log("エンジンが終了しないため止めます")
+                proc.terminate()
+                try:
+                    return finish(proc.wait(timeout=5))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    return finish(proc.wait())
+
+
+def _fail(message: str) -> int:
+    """起動失敗を failed として本体へ伝え、終了する。"""
+    _log(message)
+    payload = {"type": "error", "kind": "failed", "message": message}
+    try:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+    return 1
+
+
+def main(root: Path = ENGINE_DIR) -> int:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
+    try:
+        exe = prepare_runtime(root)
+    except BootstrapError as error:
+        return _fail(str(error))
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        return _fail("エンジンを起動できませんでした。エンジンを再導入してください。")
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.Popen(
+            [str(exe), "-X", "utf8", str(root / "engine.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(root),
+            env=_child_env(root),
+            creationflags=flags,
+        )
+    except OSError:
+        traceback.print_exc(file=sys.stderr)
+        return _fail("エンジンを起動できませんでした。エンジンを再導入してください。")
+
+    # 本体に止められたとき、子（torch 側）だけ残らないようにする。
+    # TerminateProcess のような強制終了は捕まえられないので、
+    # その場合は stdin EOF の伝播（relay）が頼りになる。
+    def stop_child(signum, _frame) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, stop_child)
+            except (OSError, ValueError):
+                pass
+
+    return relay(proc, sys.stdin.buffer, sys.stdout.buffer, sys.stderr.buffer)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

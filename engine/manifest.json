@@ -1,0 +1,10 @@
+{
+  "id": "otocetera.mms.praat",
+  "title": "MMS+Praat式エンジン",
+  "developer": "OTOcetera",
+  "version": "1.0.0",
+  "info": "MMS と Praat で音素の区間を推定します。",
+  "kind": "engine",
+  "apiVersion": 1,
+  "command": ["{python}", "bootstrap.py"]
+}

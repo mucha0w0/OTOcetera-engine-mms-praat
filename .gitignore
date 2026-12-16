@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# エンジン同梱物と生成物。scripts/build_mms_praat_engine.ps1 が
+# 用意する。リポジトリに入れない（モデル重みはビルド時取得）。
+engine/python.zip
+engine/hub/
+engine/runtime/
+engine/.runtime-*/
+engine/.runtime-extract.lock/
+dist/
+*.otcex
+
+# エディタ・OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

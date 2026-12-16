@@ -1,0 +1,52 @@
+Third-party notices for the otocetera.mms.praat engine
+======================================================
+
+The engine's own code is licensed under GPL-3.0-or-later
+(see LICENSE). The components below are bundled in the
+distributed .otcex package but are not part of this repository:
+the MMS model weights are fetched at build time, and the runtime
+(python.zip) is assembled at build time. Their license texts are
+kept inside python.zip (LICENSE.txt at its root and each
+package's dist-info license files), and the build script
+(scripts/build_mms_praat_engine.ps1) verifies that they are
+present before packaging. The .otcex package also carries a
+generated THIRD_PARTY_NOTICES.txt with the model attribution
+and the model file's SHA256.
+
+MMS model weights (hub/checkpoints/model.pt in the .otcex)
+----------------------------------------------------------
+Massively Multilingual Speech (MMS) forced-alignment model
+weights, as packaged by torchaudio (MMS_FA bundle), fetched
+from the torchaudio distribution point at build time.
+Pratap et al., "Scaling Speech Technology to 1,000+ Languages",
+2023.
+Licensed under the Creative Commons Attribution-NonCommercial
+4.0 International License (CC-BY-NC 4.0):
+https://creativecommons.org/licenses/by-nc/4.0/
+Attribution is required and use is limited to non-commercial
+purposes. This applies to the model weights only, not to the
+engine code.
+
+Bundled runtime (python.zip in the .otcex)
+------------------------------------------
+- Python 3.12.10 (embedded distribution):
+  Python Software Foundation License.
+  https://docs.python.org/3.12/license.html
+- PyTorch (torch / torchaudio 2.8.0+cpu):
+  BSD 3-Clause License (with additional notices for bundled
+  components, kept in the packages' dist-info).
+  https://github.com/pytorch/pytorch/blob/main/LICENSE
+  https://github.com/pytorch/audio/blob/main/LICENSE
+- Parselmouth 0.4.6 / Praat:
+  GNU General Public License version 3 or later.
+  Parselmouth: https://github.com/YannickJadoul/Parselmouth
+  Praat: https://www.fon.hum.uva.nl/praat/
+- NumPy 2.2.6:
+  BSD 3-Clause License (with additional notices for bundled
+  components, kept in the package's dist-info).
+  https://numpy.org/doc/stable/license.html
+- soundfile 0.13.1:
+  BSD 3-Clause License. The bundled libsndfile is under the
+  GNU Lesser General Public License version 2.1 or later
+  (see the package's dist-info license files).
+  https://github.com/bastibe/python-soundfile
