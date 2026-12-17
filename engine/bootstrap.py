@@ -117,6 +117,41 @@ def _log_traceback() -> None:
         _LOG.write(text)
 
 
+# 起動条件の記録に残す環境変数。単体実行では動くのに本体経由でだけ
+# 起動が止まる、といった切り分けに使う。値そのものが要るものだけに絞る。
+_DIAGNOSTIC_ENV = (
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONNOUSERSITE",
+    "PYTHONUTF8",
+    "TORCH_HOME",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "KMP_AFFINITY",
+    "KMP_DUPLICATE_LIB_OK",
+)
+
+
+def _log_launch_conditions(root: Path) -> None:
+    """起動条件を engine.log へ残す（本体経由と単体実行の差を見るため）。"""
+    env = ", ".join(f"{name}={os.environ.get(name, '(未設定)')}" for name in _DIAGNOSTIC_ENV)
+    _log(f"起動条件: python={sys.executable} argv={sys.argv} cwd={os.getcwd()} root={root}")
+    _log(f"起動条件: env {env} PATH長={len(os.environ.get('PATH', ''))}")
+
+
+def _child_creationflags() -> int:
+    """子プロセスの creationflags。
+
+    CREATE_DEFAULT_ERROR_MODE は、DLL 読み込み失敗などのシステム
+    エラーダイアログを出さないためのもの。隠れたコンソールで
+    ダイアログが出ると、誰にも押せずプロセスが無言で止まって見える。
+    """
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+        subprocess, "CREATE_DEFAULT_ERROR_MODE", 0
+    )
+
+
 def _heartbeat(stop: threading.Event, interval: float = _HEARTBEAT_SECONDS) -> None:
     """ready（子の最初の stdout 行）まで定期的に stderr へ1行出す。
 
@@ -387,6 +422,7 @@ def main(root: Path = ENGINE_DIR) -> int:
             reconfigure(encoding="utf-8")
     _LOG = _EngineLog(root)
     _log("エンジンを起動します")
+    _log_launch_conditions(root)
     # ready（子の最初の stdout 行）が来るまでハートビートを出す。
     # 展開待ち・import・モデル読み込みの無音区間で ready 待ち 180 秒に
     # 引っかからないため。
@@ -410,7 +446,6 @@ def _run(root: Path, ready_seen: threading.Event) -> int:
         _log_traceback()
         return _fail("エンジンを起動できませんでした。エンジンを再導入してください。")
 
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.Popen(
             [str(exe), "-X", "utf8", str(root / "engine.py")],
@@ -419,12 +454,12 @@ def _run(root: Path, ready_seen: threading.Event) -> int:
             stderr=subprocess.PIPE,
             cwd=str(root),
             env=_child_env(root),
-            creationflags=flags,
+            creationflags=_child_creationflags(),
         )
     except OSError:
         _log_traceback()
         return _fail("エンジンを起動できませんでした。エンジンを再導入してください。")
-    _log("エンジン本体を起動しました（モデル読み込み中）")
+    _log(f"エンジン本体を起動しました（モデル読み込み中、pid={proc.pid}）")
 
     # 本体に止められたとき、子（torch 側）だけ残らないようにする。
     # TerminateProcess のような強制終了は捕まえられないので、

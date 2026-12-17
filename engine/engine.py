@@ -23,11 +23,13 @@ hello の応答として failed（再導入案内）を返す。
 from __future__ import annotations
 
 import contextlib
+import faulthandler
 import json
 import os
 import queue
 import sys
 import threading
+import time
 import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -65,6 +67,19 @@ class Failed(Exception):
     """
 
 
+_STARTED = time.monotonic()
+
+
+def _stage(label: str) -> None:
+    """初期化の段階を stderr へ残す（bootstrap が engine.log へ転記する）。
+
+    本体経由でだけ起動が止まる場合に、import・モデル確認・読み込みの
+    どこで止まったか分かるようにするための診断。
+    """
+    elapsed = time.monotonic() - _STARTED
+    print(f"[otocetera.mms.praat] +{elapsed:.1f}s {label}", file=sys.stderr, flush=True)
+
+
 @contextlib.contextmanager
 def _stderr_heartbeat(label: str, interval: float = 10.0) -> Iterator[None]:
     """処理中、stderr へ定期的に1行出す。
@@ -95,20 +110,37 @@ def _initialize() -> None:
     # import（torch 等）からモデル読み込みまで無音区間を作らない。
     # 本体の ready 待ち 180 秒は stderr 出力で延びる。bootstrap.py 側でも
     # ready までハートビートを出すが、こちら単体でも成立させる。
-    with _stderr_heartbeat("エンジンを起動しています"):
-        try:
-            import align_mms
-            import precision
-        except Exception:
-            traceback.print_exc(file=sys.stderr)
-            raise Failed(_RUNTIME_MISSING_MESSAGE) from None
-        if not align_mms.bundled_model_ready():
-            raise Failed(_MODEL_MISSING_MESSAGE)
-        try:
-            ready = precision.warmup()
-        except Exception:
-            traceback.print_exc(file=sys.stderr)
-            raise Failed(_MODEL_MISSING_MESSAGE) from None
+    _stage(
+        f"初期化開始: python={sys.executable} cwd={os.getcwd()} "
+        f"TORCH_HOME={os.environ.get('TORCH_HOME', '(未設定)')} "
+        f"PYTHONPATH={os.environ.get('PYTHONPATH', '(未設定)')}"
+    )
+    # 初期化が長引いたら、止まっている場所のスタックを定期的に残す。
+    # 通常は数秒で終わるので、ダンプが出ること自体が異常の合図になる。
+    faulthandler.dump_traceback_later(45.0, repeat=True, file=sys.stderr)
+    try:
+        with _stderr_heartbeat("エンジンを起動しています"):
+            try:
+                _stage("align_mms を読み込みます")
+                import align_mms
+
+                _stage("precision を読み込みます")
+                import precision
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+                raise Failed(_RUNTIME_MISSING_MESSAGE) from None
+            _stage("モデルを確認します")
+            if not align_mms.bundled_model_ready():
+                raise Failed(_MODEL_MISSING_MESSAGE)
+            try:
+                _stage("モデルを読み込みます")
+                ready = precision.warmup()
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+                raise Failed(_MODEL_MISSING_MESSAGE) from None
+            _stage("初期化が終わりました")
+    finally:
+        faulthandler.cancel_dump_traceback_later()
     if not ready:
         raise Failed(_RUNTIME_MISSING_MESSAGE)
 

@@ -300,6 +300,23 @@ class HeartbeatLogTest(unittest.TestCase):
                 log.close()
             self.assertEqual((root / "engine.log").read_text(encoding="utf-8"), "new\n")
 
+    def test_child_creationflags_suppress_error_dialogs(self) -> None:
+        flags = bootstrap._child_creationflags()
+        # Windows では隠れたコンソールでエラーダイアログを出さない。
+        self.assertEqual(
+            flags,
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_DEFAULT_ERROR_MODE", 0),
+        )
+
+    def test_launch_conditions_logged(self) -> None:
+        lines: list[str] = []
+        with mock.patch.object(bootstrap, "_log", side_effect=lines.append):
+            bootstrap._log_launch_conditions(ENGINE_DIR)
+        joined = "\n".join(lines)
+        self.assertIn("起動条件: python=", joined)
+        self.assertIn("TORCH_HOME=", joined)
+
     def test_relay_first_stdout_and_stderr_tee(self) -> None:
         proc = subprocess.Popen(
             [
