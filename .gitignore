@@ -12,6 +12,7 @@ engine/hub/
 engine/runtime/
 engine/.runtime-*/
 engine/.runtime-extract.lock/
+engine/engine.log
 dist/
 *.otcex
 

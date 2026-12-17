@@ -9,11 +9,19 @@
 ファイルしか ``command`` 先頭に書けない）を通らないため、この起動役が
 必要になる（ENGINE_API.md §4.2）。標準ライブラリだけで書いてあり、
 numpy にも依存しない。プロトコルの解釈はしない（中継のみ）。
-ログと進捗は stderr へ出す。stdout はプロトコル専用。
+ログと進捗は stderr へ出す。stdout はプロトコル専用。stderr の内容は
+エンジンフォルダ内の ``engine.log`` にも残す（本体の画面には理由が
+出ない失敗でも、あとから追えるように）。
+
+本体の ready 待ち（180秒）は stderr の行出力で延びる。展開・torch の
+import・モデル読み込みのどこで時間がかかっても打ち切られないよう、
+子の最初の stdout 行（ready / error）が来るまで、定期的に stderr へ
+ハートビート行を出す。
 """
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import shutil
@@ -37,14 +45,86 @@ _LOCK_STALE_SECONDS = 120.0
 _LOCK_WAIT_SECONDS = 900.0
 # stdin が閉じたあと、子が自分で終わるのを待つ猶予。
 _CHILD_EXIT_GRACE_SECONDS = 10.0
+# 起動中（ready 前）のハートビート間隔。本体の ready 待ち 180 秒より
+# 十分短くする。
+_HEARTBEAT_SECONDS = 10.0
+_LOG_NAME = "engine.log"
+# ログがこれを超えていたら起動時に切り捨てる（無限に太らせない）。
+_LOG_MAX_BYTES = 5 * 1024 * 1024
+_STARTED = time.monotonic()
 
 
 class BootstrapError(Exception):
     """ランタイムを用意できない（python.zip 欠落・破損など）。"""
 
 
+class _EngineLog:
+    """エンジンフォルダ内の engine.log への追記。失敗しても起動は止めない。"""
+
+    def __init__(self, root: Path) -> None:
+        self._handle = None
+        self._lock = threading.Lock()
+        try:
+            path = root / _LOG_NAME
+            if path.is_file() and path.stat().st_size > _LOG_MAX_BYTES:
+                path.unlink()
+            self._handle = path.open("a", encoding="utf-8", errors="replace")
+        except OSError:
+            self._handle = None
+
+    def write(self, text: str) -> None:
+        if self._handle is None:
+            return
+        with self._lock:
+            try:
+                self._handle.write(text)
+                self._handle.flush()
+            except (OSError, ValueError):
+                pass
+
+    def write_bytes(self, data: bytes) -> None:
+        self.write(data.decode("utf-8", errors="replace"))
+
+    def close(self) -> None:
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except (OSError, ValueError):
+                pass
+            self._handle = None
+
+
+_LOG: _EngineLog | None = None
+
+
+def _stamp() -> str:
+    now = datetime.datetime.now().strftime("%H:%M:%S")
+    return f"{now} +{time.monotonic() - _STARTED:.0f}s"
+
+
 def _log(message: str) -> None:
-    print(f"[otocetera.mms.praat] {message}", file=sys.stderr, flush=True)
+    line = f"[otocetera.mms.praat] {_stamp()} {message}"
+    print(line, file=sys.stderr, flush=True)
+    if _LOG is not None:
+        _LOG.write(line + "\n")
+
+
+def _log_traceback() -> None:
+    text = traceback.format_exc()
+    sys.stderr.write(text)
+    sys.stderr.flush()
+    if _LOG is not None:
+        _LOG.write(text)
+
+
+def _heartbeat(stop: threading.Event, interval: float = _HEARTBEAT_SECONDS) -> None:
+    """ready（子の最初の stdout 行）まで定期的に stderr へ1行出す。
+
+    本体の ready 待ちは stderr 出力で延びるので、展開・import・モデル
+    読み込みのどこが長引いても 180 秒で打ち切られなくなる。
+    """
+    while not stop.wait(interval):
+        _log("エンジンを起動しています")
 
 
 def _extract(
@@ -211,12 +291,22 @@ def _child_env(root: Path) -> dict[str, str]:
     return env
 
 
-def _pump(src, dst, close_dst: bool = False) -> None:
-    """行単位で素通しする。close_dst のときは src の EOF で dst を閉じる。"""
+def _pump(src, dst, close_dst: bool = False, tee: _EngineLog | None = None, on_first=None) -> None:
+    """行単位で素通しする。close_dst のときは src の EOF で dst を閉じる。
+
+    tee があれば中継した行をログにも残す。on_first は最初の行で1回呼ぶ。
+    """
+    first = True
     try:
         for line in src:
+            if first:
+                first = False
+                if on_first is not None:
+                    on_first()
             dst.write(line)
             dst.flush()
+            if tee is not None:
+                tee.write_bytes(line if isinstance(line, bytes) else line.encode("utf-8", "replace"))
     except (OSError, ValueError):
         pass
     finally:
@@ -227,7 +317,7 @@ def _pump(src, dst, close_dst: bool = False) -> None:
                 pass
 
 
-def relay(proc: subprocess.Popen, stdin, stdout, stderr) -> int:
+def relay(proc: subprocess.Popen, stdin, stdout, stderr, on_first_stdout=None, log: _EngineLog | None = None) -> int:
     """子プロセスと stdin / stdout / stderr を中継し、終了コードを返す。
 
     - 本体が stdin を閉じたら子の stdin も閉じ、猶予内に終わらなければ
@@ -241,8 +331,10 @@ def relay(proc: subprocess.Popen, stdin, stdout, stderr) -> int:
         stdin_done.set()
 
     out_threads = [
-        threading.Thread(target=_pump, args=(proc.stdout, stdout), daemon=True),
-        threading.Thread(target=_pump, args=(proc.stderr, stderr), daemon=True),
+        threading.Thread(
+            target=_pump, args=(proc.stdout, stdout), kwargs={"on_first": on_first_stdout}, daemon=True
+        ),
+        threading.Thread(target=_pump, args=(proc.stderr, stderr), kwargs={"tee": log}, daemon=True),
     ]
     threading.Thread(target=pump_stdin, daemon=True).start()
     for thread in out_threads:
@@ -288,16 +380,34 @@ def _fail(message: str) -> int:
 
 
 def main(root: Path = ENGINE_DIR) -> int:
+    global _LOG
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             reconfigure(encoding="utf-8")
+    _LOG = _EngineLog(root)
+    _log("エンジンを起動します")
+    # ready（子の最初の stdout 行）が来るまでハートビートを出す。
+    # 展開待ち・import・モデル読み込みの無音区間で ready 待ち 180 秒に
+    # 引っかからないため。
+    ready_seen = threading.Event()
+    threading.Thread(target=_heartbeat, args=(ready_seen,), daemon=True).start()
+    try:
+        return _run(root, ready_seen)
+    finally:
+        ready_seen.set()
+        if _LOG is not None:
+            _LOG.close()
+            _LOG = None
+
+
+def _run(root: Path, ready_seen: threading.Event) -> int:
     try:
         exe = prepare_runtime(root)
     except BootstrapError as error:
         return _fail(str(error))
     except Exception:
-        traceback.print_exc(file=sys.stderr)
+        _log_traceback()
         return _fail("エンジンを起動できませんでした。エンジンを再導入してください。")
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -312,8 +422,9 @@ def main(root: Path = ENGINE_DIR) -> int:
             creationflags=flags,
         )
     except OSError:
-        traceback.print_exc(file=sys.stderr)
+        _log_traceback()
         return _fail("エンジンを起動できませんでした。エンジンを再導入してください。")
+    _log("エンジン本体を起動しました（モデル読み込み中）")
 
     # 本体に止められたとき、子（torch 側）だけ残らないようにする。
     # TerminateProcess のような強制終了は捕まえられないので、
@@ -331,7 +442,16 @@ def main(root: Path = ENGINE_DIR) -> int:
             except (OSError, ValueError):
                 pass
 
-    return relay(proc, sys.stdin.buffer, sys.stdout.buffer, sys.stderr.buffer)
+    code = relay(
+        proc,
+        sys.stdin.buffer,
+        sys.stdout.buffer,
+        sys.stderr.buffer,
+        on_first_stdout=ready_seen.set,
+        log=_LOG,
+    )
+    _log(f"エンジンが終了しました（終了コード {code}）")
+    return code
 
 
 if __name__ == "__main__":

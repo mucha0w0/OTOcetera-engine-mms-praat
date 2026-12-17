@@ -270,5 +270,61 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), b"bye\n")
 
 
+class HeartbeatLogTest(unittest.TestCase):
+    def test_heartbeat_emits_until_stopped(self) -> None:
+        stop = threading.Event()
+        lines: list[str] = []
+        with mock.patch.object(bootstrap, "_log", side_effect=lines.append):
+            thread = threading.Thread(target=bootstrap._heartbeat, args=(stop, 0.05))
+            thread.start()
+            time.sleep(0.22)
+            stop.set()
+            thread.join(timeout=5)
+        self.assertGreaterEqual(len(lines), 2)
+        count = len(lines)
+        time.sleep(0.12)
+        self.assertEqual(len(lines), count)  # 止めたら増えない
+
+    def test_engine_log_appends_and_truncates_oversize(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = bootstrap._EngineLog(root)
+            log.write("first\n")
+            log.write_bytes(b"second\n")
+            log.close()
+            self.assertEqual((root / "engine.log").read_text(encoding="utf-8"), "first\nsecond\n")
+            # 上限を超えていたら起動時に切り捨てる。
+            with mock.patch.object(bootstrap, "_LOG_MAX_BYTES", 4):
+                log = bootstrap._EngineLog(root)
+                log.write("new\n")
+                log.close()
+            self.assertEqual((root / "engine.log").read_text(encoding="utf-8"), "new\n")
+
+    def test_relay_first_stdout_and_stderr_tee(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; sys.stderr.write('boot log\\n'); sys.stderr.flush();"
+                    " sys.stdout.write('ready\\n'); sys.stdout.flush()"
+                ),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        first = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            log = bootstrap._EngineLog(Path(tmp))
+            code = bootstrap.relay(
+                proc, io.BytesIO(b""), io.BytesIO(), io.BytesIO(), on_first_stdout=first.set, log=log
+            )
+            log.close()
+            self.assertEqual(code, 0)
+            self.assertTrue(first.is_set())  # ready 行でハートビートを止められる
+            self.assertIn("boot log", (Path(tmp) / "engine.log").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

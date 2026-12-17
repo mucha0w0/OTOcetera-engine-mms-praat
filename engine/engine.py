@@ -92,20 +92,23 @@ def _initialize() -> None:
 
     失敗は Failed にして、ready を返さずに failed を返す。
     """
-    try:
-        import align_mms
-        import precision
-    except Exception:
-        traceback.print_exc(file=sys.stderr)
-        raise Failed(_RUNTIME_MISSING_MESSAGE) from None
-    if not align_mms.bundled_model_ready():
-        raise Failed(_MODEL_MISSING_MESSAGE)
-    try:
-        with _stderr_heartbeat("モデルを読み込んでいます"):
+    # import（torch 等）からモデル読み込みまで無音区間を作らない。
+    # 本体の ready 待ち 180 秒は stderr 出力で延びる。bootstrap.py 側でも
+    # ready までハートビートを出すが、こちら単体でも成立させる。
+    with _stderr_heartbeat("エンジンを起動しています"):
+        try:
+            import align_mms
+            import precision
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            raise Failed(_RUNTIME_MISSING_MESSAGE) from None
+        if not align_mms.bundled_model_ready():
+            raise Failed(_MODEL_MISSING_MESSAGE)
+        try:
             ready = precision.warmup()
-    except Exception:
-        traceback.print_exc(file=sys.stderr)
-        raise Failed(_MODEL_MISSING_MESSAGE) from None
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            raise Failed(_MODEL_MISSING_MESSAGE) from None
     if not ready:
         raise Failed(_RUNTIME_MISSING_MESSAGE)
 
