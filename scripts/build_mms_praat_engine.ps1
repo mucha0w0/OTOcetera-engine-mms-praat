@@ -26,7 +26,7 @@ param(
     # model.pt の SHA256（実行時に表示される）を確認し、ここへ既定値として
     # 固定すること。固定するまでは、取得元が差し替わってもサイズ下限
     # チェックしか効かない。CI（release.yml）もこの既定値に依存する。
-    [string]$ModelSha256 = "",
+    [string]$ModelSha256 = "20ef12963ab4924bef49ac4fc7f58ad5da2ee43b2c11bc8c853c9b90ecdbc680",
     [switch]$PrepareEngineDir,
     [switch]$ReuseRuntime
 )
