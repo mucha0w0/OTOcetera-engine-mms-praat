@@ -146,11 +146,12 @@ class PrepareRuntimeTest(unittest.TestCase):
             root = Path(tmp)
             _make_zip(root / "python.zip", {"python.exe": b"exe", "Lib/site-packages/x.py": b"x"})
             exe = bootstrap.prepare_runtime(root)
-            self.assertEqual(exe, root / "runtime" / "python.exe")
+            # Windows では短いパス名（RUNNER~1 等）と長いパス名が混ざるため正規化して比べる。
+            self.assertEqual(exe.resolve(), (root / "runtime" / "python.exe").resolve())
             self.assertEqual((root / "runtime" / "Lib" / "site-packages" / "x.py").read_bytes(), b"x")
             # 展開済みは再利用する（python.zip を消しても通る）。
             (root / "python.zip").unlink()
-            self.assertEqual(bootstrap.prepare_runtime(root), exe)
+            self.assertEqual(bootstrap.prepare_runtime(root).resolve(), exe.resolve())
             # 一時フォルダやロックが残っていない。
             self.assertEqual([p.name for p in root.iterdir() if p.name.startswith(".runtime")], [])
 
