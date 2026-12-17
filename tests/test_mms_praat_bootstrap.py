@@ -317,7 +317,23 @@ class HeartbeatLogTest(unittest.TestCase):
         self.assertEqual(env["OPENBLAS_NUM_THREADS"], "1")
         self.assertEqual(env["GOTO_NUM_THREADS"], "1")
         self.assertEqual(env["OPENBLAS_MAIN_FREE"], "1")
+        self.assertEqual(env["GFORTRAN_UNBUFFERED_PRECONNECTED"], "1")
         self.assertEqual(env["OMP_NUM_THREADS"], "4")
+
+    def test_stdin_devnull_swaps_and_restores_fd0(self) -> None:
+        # 初期化中だけ fd 0 が devnull（読むと即 EOF）になり、
+        # 終わったら元の fd へ戻ること。
+        import os
+
+        before = os.fstat(0)
+        with engine._stdin_devnull(True):
+            self.assertEqual(os.read(0, 1), b"")
+        after = os.fstat(0)
+        self.assertEqual((before.st_dev, before.st_ino), (after.st_dev, after.st_ino))
+
+    def test_stdin_devnull_disabled_is_noop(self) -> None:
+        with engine._stdin_devnull(False):
+            pass
 
     def test_launch_conditions_logged(self) -> None:
         lines: list[str] = []

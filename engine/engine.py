@@ -50,6 +50,9 @@ os.environ.setdefault("TQDM_DISABLE", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("GOTO_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_MAIN_FREE", "1")
+# numpy 同梱 OpenBLAS の libgfortran 初期化が、開いたままの stdin
+# パイプで止まる事例への保険（正は _stdin_devnull での切り替え）。
+os.environ.setdefault("GFORTRAN_UNBUFFERED_PRECONNECTED", "1")
 
 API_VERSION = 1
 
@@ -108,6 +111,38 @@ def _stderr_heartbeat(label: str, interval: float = 10.0) -> Iterator[None]:
         stop.set()
 
 
+@contextlib.contextmanager
+def _stdin_devnull(enabled: bool) -> Iterator[None]:
+    """初期化のあいだだけ fd 0 を devnull へ切り替える。
+
+    numpy 同梱 OpenBLAS（MinGW gfortran ビルド）の libgfortran
+    初期化は stdin を調べるため、hello を読んだあとデータが来ない
+    開いたままのパイプが stdin だと、import 中に止まることがある
+    （OpenBLAS の既知事例。単体実行は stdin が EOF なので止まらない）。
+    Fortran の標準入力はこのエンジンでは使わないので、import と
+    モデル読み込みのあいだ fd 0 を devnull にして、終わったら
+    プロトコル用のパイプへ戻す。読み手スレッドはこのあいだ
+    次の行を読まないよう止めてある（_serve の resume）。
+    """
+    if not enabled:
+        yield
+        return
+    try:
+        saved = os.dup(0)
+    except OSError:
+        yield
+        return
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(devnull, 0)
+        _stage("初期化中は標準入力を切り離します")
+        yield
+    finally:
+        os.dup2(saved, 0)
+        os.close(devnull)
+        os.close(saved)
+
+
 def _initialize() -> None:
     """モデルを読み込む。hello の応答（ready）前に 1 回だけ呼ぶ。
 
@@ -135,6 +170,15 @@ def _initialize() -> None:
             except Exception:
                 traceback.print_exc(file=sys.stderr)
                 raise Failed(_RUNTIME_MISSING_MESSAGE) from None
+            # Parselmouth も初期化中に読み込む。解析中の遅延 import
+            # だと stdin パイプが開いた状態での DLL 読み込みになるため。
+            _stage("parselmouth を読み込みます")
+            try:
+                import praat_refine
+
+                praat_refine.available()
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
             _stage("モデルを確認します")
             if not align_mms.bundled_model_ready():
                 raise Failed(_MODEL_MISSING_MESSAGE)
@@ -295,11 +339,17 @@ def _serve(stdin=None, stdout=None, watch_eof: bool = False) -> int:
     _out = sys.stdout if stdout is None else stdout
     lines: queue.Queue[str | None] = queue.Queue()
     eof = threading.Event()
+    # hello の次の行は、初期化（fd 0 の切り替え）が終わるまで読まない。
+    resume = threading.Event()
 
     def read_stdin() -> None:
         try:
+            first = True
             for raw in stdin:
                 lines.put(raw)
+                if first:
+                    first = False
+                    resume.wait()
         except (OSError, ValueError):
             pass
         finally:
@@ -322,10 +372,12 @@ def _serve(stdin=None, stdout=None, watch_eof: bool = False) -> int:
             _send({"type": "error", "kind": "failed", "message": "解析できませんでした。"})
             return 1
         if not isinstance(message, dict):
+            resume.set()
             continue
         kind = message.get("type")
         if kind == "hello":
             if message.get("apiVersion") != API_VERSION:
+                resume.set()
                 _send(
                     {
                         "type": "error",
@@ -335,8 +387,10 @@ def _serve(stdin=None, stdout=None, watch_eof: bool = False) -> int:
                 )
                 return 1
             try:
-                _initialize()
+                with _stdin_devnull(stdin is sys.stdin):
+                    _initialize()
             except Failed as error:
+                resume.set()
                 _send(
                     {
                         "type": "error",
@@ -345,8 +399,10 @@ def _serve(stdin=None, stdout=None, watch_eof: bool = False) -> int:
                     }
                 )
                 return 1
+            resume.set()
             _send({"type": "ready", "apiVersion": API_VERSION})
         elif kind == "analyze":
+            resume.set()
             _current_id = message.get("id")
             _analyzing.set()
             try:
@@ -396,7 +452,10 @@ def _serve(stdin=None, stdout=None, watch_eof: bool = False) -> int:
                 _send({"type": "result", "id": _current_id, "spans": rows})
             _current_id = None
         elif kind == "shutdown":
+            resume.set()
             return 0
+        else:
+            resume.set()
         # 未知の type は将来の拡張として無視する。
     return 0
 

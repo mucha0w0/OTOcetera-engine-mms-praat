@@ -138,6 +138,30 @@ def _log_launch_conditions(root: Path) -> None:
     env = ", ".join(f"{name}={os.environ.get(name, '(未設定)')}" for name in _DIAGNOSTIC_ENV)
     _log(f"起動条件: python={sys.executable} argv={sys.argv} cwd={os.getcwd()} root={root}")
     _log(f"起動条件: env {env} PATH長={len(os.environ.get('PATH', ''))}")
+    _log(f"起動条件: {_process_conditions()}")
+
+
+def _process_conditions() -> str:
+    """affinity・優先度・コンソール有無（本体経由と単体の差の記録）。"""
+    parts = [f"pid={os.getpid()}", f"ppid={os.getppid()}"]
+    if os.name != "nt":
+        return " ".join(parts)
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        process = kernel32.GetCurrentProcess()
+        affinity = ctypes.c_size_t(0)
+        system = ctypes.c_size_t(0)
+        if kernel32.GetProcessAffinityMask(
+            process, ctypes.byref(affinity), ctypes.byref(system)
+        ):
+            parts.append(f"affinity={affinity.value:#x}/{system.value:#x}")
+        parts.append(f"priority={kernel32.GetPriorityClass(process):#x}")
+        parts.append(f"console={'あり' if kernel32.GetConsoleWindow() else 'なし'}")
+    except Exception:
+        parts.append("affinity等=取得失敗")
+    return " ".join(parts)
 
 
 def _child_creationflags() -> int:
@@ -329,6 +353,10 @@ def _child_env(root: Path) -> dict[str, str]:
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["GOTO_NUM_THREADS"] = "1"
     env["OPENBLAS_MAIN_FREE"] = "1"
+    # libgfortran 初期化が開いたままの stdin パイプで止まる事例への
+    # 保険。正は engine.py が初期化中だけ fd 0 を devnull へ
+    # 切り替えること。
+    env["GFORTRAN_UNBUFFERED_PRECONNECTED"] = "1"
     # モデルはエンジンフォルダ内の hub/checkpoints/model.pt を読む。
     env["TORCH_HOME"] = str(root)
     return env
