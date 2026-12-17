@@ -44,6 +44,12 @@ if str(ENGINE_DIR) not in sys.path:
 # モデルは同梱の hub/checkpoints/model.pt だけを読む。
 os.environ["TORCH_HOME"] = str(ENGINE_DIR)
 os.environ.setdefault("TQDM_DISABLE", "1")
+# bootstrap 経由でない直接起動でも、numpy import 前に OpenBLAS を
+# 1スレッドへ固定する（本体経由で import 中に止まる事例への対策。
+# bootstrap.py の _child_env が正で、こちらは保険）。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("GOTO_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_MAIN_FREE", "1")
 
 API_VERSION = 1
 

@@ -321,6 +321,14 @@ def _child_env(root: Path) -> dict[str, str]:
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     env["TQDM_DISABLE"] = "1"
+    # numpy 同梱 OpenBLAS のスレッドプール初期化が、本体経由
+    # （コンソール無し・パイプ）でだけ import 中に止まる実機事例への対策。
+    # OpenBLAS を1スレッドに固定し、affinity 割当も切る。numpy 側の
+    # BLAS 演算はこのエンジンではほぼ使わないため性能影響は小さい。
+    # OMP_NUM_THREADS は torch の推論並列にも効くので触らない。
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["GOTO_NUM_THREADS"] = "1"
+    env["OPENBLAS_MAIN_FREE"] = "1"
     # モデルはエンジンフォルダ内の hub/checkpoints/model.pt を読む。
     env["TORCH_HOME"] = str(root)
     return env

@@ -309,6 +309,16 @@ class HeartbeatLogTest(unittest.TestCase):
             | getattr(subprocess, "CREATE_DEFAULT_ERROR_MODE", 0),
         )
 
+    def test_child_env_pins_openblas_single_thread(self) -> None:
+        # 本体経由で numpy import 中に止まる事例への対策。OpenBLAS は
+        # 1スレッド固定、torch 推論に効く OMP_NUM_THREADS は触らない。
+        with mock.patch.dict("os.environ", {"OPENBLAS_NUM_THREADS": "8", "OMP_NUM_THREADS": "4"}):
+            env = bootstrap._child_env(ENGINE_DIR)
+        self.assertEqual(env["OPENBLAS_NUM_THREADS"], "1")
+        self.assertEqual(env["GOTO_NUM_THREADS"], "1")
+        self.assertEqual(env["OPENBLAS_MAIN_FREE"], "1")
+        self.assertEqual(env["OMP_NUM_THREADS"], "4")
+
     def test_launch_conditions_logged(self) -> None:
         lines: list[str] = []
         with mock.patch.object(bootstrap, "_log", side_effect=lines.append):
