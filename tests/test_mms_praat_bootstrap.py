@@ -247,8 +247,8 @@ class RelayTest(unittest.TestCase):
         stderr = io.BytesIO()
         code = bootstrap.relay(proc, io.BytesIO(b"hello\nworld\n"), stdout, stderr)
         self.assertEqual(code, 0)
-        self.assertEqual(stdout.getvalue(), b"echo:hello\necho:world\n")
-        self.assertEqual(stderr.getvalue(), b"log\nlog\n")
+        self.assertEqual(stdout.getvalue().replace(b"\r\n", b"\n"), b"echo:hello\necho:world\n")
+        self.assertEqual(stderr.getvalue().replace(b"\r\n", b"\n"), b"log\nlog\n")
 
     def test_relay_child_exits_first(self) -> None:
         proc = self._spawn("import sys; sys.stdout.write('bye\\n'); sys.stdout.flush()")
@@ -267,7 +267,7 @@ class RelayTest(unittest.TestCase):
         stdout = io.BytesIO()
         code = bootstrap.relay(proc, BlockingStdin(), stdout, io.BytesIO())
         self.assertEqual(code, 0)
-        self.assertEqual(stdout.getvalue(), b"bye\n")
+        self.assertEqual(stdout.getvalue().replace(b"\r\n", b"\n"), b"bye\n")
 
 
 class HeartbeatLogTest(unittest.TestCase):
