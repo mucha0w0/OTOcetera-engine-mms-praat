@@ -22,10 +22,10 @@ param(
     [string]$PythonVersion = "3.12.10",
     [string]$ModelUrl = "https://dl.fbaipublicfiles.com/mms/torchaudio/ctc_alignment_mling_uroman/model.pt",
     [string]$ModelPath = "",
-    # TODO(宿題): モデル SHA256 の固定値がまだ無い。実機で一度取得した
-    # model.pt の SHA256（実行時に表示される）を確認し、ここへ既定値として
-    # 固定すること。固定するまでは、取得元が差し替わってもサイズ下限
-    # チェックしか効かない。CI（release.yml）もこの既定値に依存する。
+    # モデル SHA256 の固定値。取得した model.pt がこの値と一致しない
+    # 場合はビルドを失敗させる。モデルを更新するときは、実機で取得した
+    # model.pt の SHA256（実行時に表示される）へここを更新すること。
+    # CI（release.yml）もこの既定値に依存する。
     [string]$ModelSha256 = "20ef12963ab4924bef49ac4fc7f58ad5da2ee43b2c11bc8c853c9b90ecdbc680",
     [switch]$PrepareEngineDir,
     [switch]$ReuseRuntime
