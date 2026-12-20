@@ -6,10 +6,17 @@
 #   powershell -File scripts/build_mms_praat_engine.ps1 -PrepareEngineDir
 #
 # -PrepareEngineDir は .otcex を作る代わりに、python.zip と
-# hub/checkpoints/model.pt を engine/ へ置く
+# hub/checkpoints/model.pt.xz を engine/ へ置く
 # （開発用。engine/ フォルダごと本体の engines\ へ手動配置して、
 # 本体から選ぶ確認に使う）。
 # どちらも gitignore 対象で、リポジトリには入らない。
+#
+# 軽量化のため、モデルは raw xz（preset 6）で梱包し、bootstrap.py が
+# 初回起動時に model.pt へ展開してサイズと SHA256 を検証する
+# （展開後は配布元 model.pt とビット一致）。python.zip は ZIP_LZMA
+# （preset 6）で作り、推論に不要な部品（__pycache__、pip 等、
+# torch/include、*.lib、*.pdb）を間引く。間引きの前後で import
+# テストを通し、壊れたらビルドを失敗させる。
 #
 # 依存の版はここで固定する。torch / torchaudio と Python は旧梱包
 # （requirements-release.txt）の実績値。numpy / soundfile /
@@ -25,7 +32,9 @@ param(
     # モデル SHA256 の固定値。取得した model.pt がこの値と一致しない
     # 場合はビルドを失敗させる。モデルを更新するときは、実機で取得した
     # model.pt の SHA256（実行時に表示される）へここを更新すること。
-    # CI（release.yml）もこの既定値に依存する。
+    # engine/bootstrap.py の _MODEL_SIZE / _MODEL_SHA256（展開後の
+    # 検証値）もあわせて更新すること。CI（release.yml）もこの既定値に
+    # 依存する。
     [string]$ModelSha256 = "20ef12963ab4924bef49ac4fc7f58ad5da2ee43b2c11bc8c853c9b90ecdbc680",
     [switch]$PrepareEngineDir,
     [switch]$ReuseRuntime
@@ -153,12 +162,119 @@ function Test-RuntimeImports {
     }
 }
 
+function Get-CompressPython {
+    param([string]$RuntimeDir)
+    # 圧縮（xz / ZIP_LZMA）に使う Python。埋め込みランタイムを優先し、
+    # -ReuseRuntime で runtime フォルダが無い場合はシステムの python へ
+    # フォールバックする。python.zip の展開をフォールバックにしないのは、
+    # ZIP_LZMA のエントリを PowerShell 5.1 の Expand-Archive が読めないため。
+    $embedded = Join-Path $RuntimeDir "python.exe"
+    if (Test-Path $embedded) { return $embedded }
+    foreach ($name in @("python", "py")) {
+        $command = Get-Command $name -ErrorAction SilentlyContinue
+        if (-not $command) { continue }
+        & $command.Source --version | Out-Null
+        if ($LASTEXITCODE -eq 0) { return $command.Source }
+    }
+    throw "圧縮に使う Python が見つかりません。埋め込みランタイムかシステムの python が必要です。"
+}
+
+function Invoke-CompressPython {
+    param(
+        [string]$Python,
+        [string]$ScriptName,
+        [string]$ScriptText,
+        [string[]]$Arguments,
+        [string]$Failure
+    )
+    $scriptPath = Join-Path $CacheDir $ScriptName
+    Save-Utf8 $scriptPath $ScriptText
+    Invoke-Native { & $Python $scriptPath @Arguments } $Failure
+}
+
+function Trim-Runtime {
+    param([string]$RuntimeDir)
+    # 推論に不要な部品だけを保守的に間引く。依存パッケージ自体
+    # （sympy 等）は import 経路の想定外を避けるため消さない。
+    # 間引き後は呼び出し側で import テストを再実行すること。
+    $sitePackages = Join-Path $RuntimeDir "Lib\site-packages"
+    foreach ($name in @("pip", "setuptools", "wheel")) {
+        $dir = Join-Path $sitePackages $name
+        if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+        Get-ChildItem $sitePackages -Directory -Filter "$name-*.dist-info" -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force
+    }
+    $scripts = Join-Path $RuntimeDir "Scripts"
+    if (Test-Path $scripts) {
+        Get-ChildItem $scripts -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "^(pip|wheel)" } |
+            Remove-Item -Force
+    }
+    $torchInclude = Join-Path $sitePackages "torch\include"
+    if (Test-Path $torchInclude) { Remove-Item $torchInclude -Recurse -Force }
+    $torchLib = Join-Path $sitePackages "torch\lib"
+    if (Test-Path $torchLib) {
+        Get-ChildItem $torchLib -File -Filter "*.lib" | Remove-Item -Force
+    }
+    Get-ChildItem $RuntimeDir -Recurse -File -Filter "*.pdb" -ErrorAction SilentlyContinue |
+        Remove-Item -Force
+    Remove-Pycache $RuntimeDir
+    Write-Host "ランタイムを間引きました（__pycache__ / pip 等 / torch/include / *.lib / *.pdb）。"
+}
+
 function New-PythonZip {
-    param([string]$RuntimeDir, [string]$Destination)
+    param([string]$Python, [string]$RuntimeDir, [string]$Destination)
     if (Test-Path $Destination) { Remove-Item $Destination -Force }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::CreateFromDirectory(
-        $RuntimeDir, $Destination, [IO.Compression.CompressionLevel]::Optimal, $false)
+    # ZIP_LZMA（preset 6）。bootstrap.py の zipfile 展開でそのまま読める。
+    $script = @'
+import os
+import sys
+import zipfile
+
+root, destination = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(
+    destination, "w", compression=zipfile.ZIP_LZMA, compresslevel=6
+) as archive:
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        if not dirnames and not filenames and dirpath != root:
+            arcname = os.path.relpath(dirpath, root).replace(os.sep, "/") + "/"
+            archive.writestr(arcname, "")
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            arcname = os.path.relpath(full, root).replace(os.sep, "/")
+            archive.write(full, arcname)
+print("python.zip bytes:", os.path.getsize(destination))
+'@
+    Invoke-CompressPython $Python "make_python_zip.py" $script @($RuntimeDir, $Destination) `
+        "python.zip を作れませんでした。"
+}
+
+function New-ModelArchive {
+    param([string]$Python, [string]$ModelPath, [string]$Destination)
+    # raw xz（preset 6）。bootstrap.py が初回起動時に展開し、
+    # サイズと SHA256 を検証する。取得済みモデルより新しい
+    # アーカイブがあれば再利用する（CI キャッシュでの再圧縮回避）。
+    if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 0 -and
+        (Get-Item $Destination).LastWriteTime -ge (Get-Item $ModelPath).LastWriteTime) {
+        Write-Host "モデルアーカイブは取得済みのものを使います: $Destination"
+        return
+    }
+    $script = @'
+import lzma
+import os
+import shutil
+import sys
+
+source, destination = sys.argv[1], sys.argv[2]
+partial = destination + ".partial"
+with open(source, "rb") as src, lzma.open(partial, "wb", preset=6) as dst:
+    shutil.copyfileobj(src, dst, 1024 * 1024)
+os.replace(partial, destination)
+print("model.pt.xz bytes:", os.path.getsize(destination))
+'@
+    Invoke-CompressPython $Python "make_model_archive.py" $script @($ModelPath, $Destination) `
+        "モデルアーカイブ（model.pt.xz）を作れませんでした。"
 }
 
 function Get-Model {
@@ -189,7 +305,7 @@ function Get-Model {
         }
     }
     else {
-        Write-Warning "モデルの SHA256 が固定されていません（宿題）。上の sha256 を確認してスクリプトの既定値へ固定してください。"
+        Write-Warning "モデルの SHA256 が固定されていません。上の sha256 を確認してスクリプトの既定値へ固定してください。"
     }
     return $hash
 }
@@ -228,10 +344,13 @@ function Write-ThirdPartyNotices {
 Third-party notices for the otocetera.mms.praat engine
 ======================================================
 
-MMS model weights (hub/checkpoints/model.pt)
---------------------------------------------
+MMS model weights (hub/checkpoints/model.pt.xz in the .otcex)
+--------------------------------------------------------------
 Massively Multilingual Speech (MMS) forced-alignment model weights,
-as packaged by torchaudio (MMS_FA bundle).
+as packaged by torchaudio (MMS_FA bundle). The weights are bundled
+losslessly compressed (xz) and expanded to hub/checkpoints/model.pt
+on first run; the expanded file is bit-identical to the distributed
+model.pt.
 Pratap et al., "Scaling Speech Technology to 1,000+ Languages", 2023.
 Licensed under the Creative Commons Attribution-NonCommercial 4.0
 International License (CC-BY-NC 4.0):
@@ -282,17 +401,30 @@ if ($ReuseRuntime -and (Test-Path $pythonZip)) {
 else {
     $python = Install-EmbedPython $runtimeDir
     Test-RuntimeImports $python
-    New-PythonZip $runtimeDir $pythonZip
+    Trim-Runtime $runtimeDir
+    # 間引きで壊れていないことを確認してから zip 化する。
+    Test-RuntimeImports $python
+    # import テストで再生成された __pycache__ は梱包しない。
+    Remove-Pycache $runtimeDir
+    New-PythonZip $python $runtimeDir $pythonZip
     Write-Host ("python.zip: {0:N1} MiB" -f ((Get-Item $pythonZip).Length / 1MB))
 }
 $modelCache = Join-Path $CacheDir "hub\checkpoints\model.pt"
 $modelHash = Get-Model $modelCache
+$modelArchive = Join-Path $CacheDir "hub\checkpoints\model.pt.xz"
+$compressPython = Get-CompressPython $runtimeDir
+New-ModelArchive $compressPython $modelCache $modelArchive
+Write-Host ("model.pt.xz: {0:N1} MiB" -f ((Get-Item $modelArchive).Length / 1MB))
 
 if ($PrepareEngineDir) {
     Copy-Item $pythonZip (Join-Path $engineSource "python.zip") -Force
     $modelDir = Join-Path $engineSource "hub\checkpoints"
     New-Item -ItemType Directory -Path $modelDir -Force | Out-Null
-    Copy-Item $modelCache (Join-Path $modelDir "model.pt") -Force
+    Copy-Item $modelArchive (Join-Path $modelDir "model.pt.xz") -Force
+    # 旧形式の展開済みモデルが残っていると初回展開の確認にならない
+    # ため除去する（gitignore 対象の生成物）。
+    $staleModel = Join-Path $modelDir "model.pt"
+    if (Test-Path $staleModel) { Remove-Item $staleModel -Force }
     Write-Host "エンジンフォルダへ配置しました: $engineSource"
     return
 }
@@ -315,7 +447,7 @@ foreach ($name in $sourceFiles) {
 Copy-Item $pythonZip (Join-Path $stage "python.zip")
 $stageModelDir = Join-Path $stage "hub\checkpoints"
 New-Item -ItemType Directory -Path $stageModelDir -Force | Out-Null
-Copy-Item $modelCache (Join-Path $stageModelDir "model.pt")
+Copy-Item $modelArchive (Join-Path $stageModelDir "model.pt.xz")
 Write-ThirdPartyNotices (Join-Path $stage "THIRD_PARTY_NOTICES.txt") $modelHash
 foreach ($name in @("LICENSE", "NOTICE")) {
     $path = Join-Path $root $name
@@ -328,7 +460,7 @@ New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 $package = Join-Path $OutputDir "otocetera.mms.praat.otcex"
 if (Test-Path $package) { Remove-Item $package -Force }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-# python.zip と model.pt は圧縮済みなので、梱包は無圧縮で速くする。
+# python.zip と model.pt.xz は圧縮済みなので、梱包は無圧縮で速くする。
 [IO.Compression.ZipFile]::CreateFromDirectory(
     $stageRoot, $package, [IO.Compression.CompressionLevel]::NoCompression, $false)
 Test-PackageLimits $package

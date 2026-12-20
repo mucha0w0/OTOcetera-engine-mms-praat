@@ -20,14 +20,18 @@ MMS の強制アライメントと Praat（Parselmouth）で音素の区間を�
   ため、本体の標準ランタイムで起動するブートストラップを挟む。
 - `bootstrap.py`: 標準ライブラリのみ。同梱 `python.zip` を初回だけ
   `runtime/` へ展開（zip-slip 対策、一時フォルダ + rename で原子的、
-  展開済みは再利用）し、同梱 Python で `engine.py` を起動して
-  stdin / stdout を行単位で中継する。進捗とログは stderr へ。
+  展開済みは再利用）し、同梱モデル `hub/checkpoints/model.pt.xz`
+  （raw xz、無損失圧縮）も初回だけ `model.pt` へ展開する
+  （一時ファイルへ展開し、サイズと SHA256 が固定値と一致してから
+  rename。展開済みは再利用し、毎回の SHA 計算はしない）。
+  その後、同梱 Python で `engine.py` を起動して stdin / stdout を
+  行単位で中継する。進捗とログは stderr へ。
   本体の stdin が閉じたら子の stdin も閉じ、終わらなければ止める。
 - `engine.py`: JSON 行プロトコルの入口。モデル読み込みは ready 前に
   行い、失敗は failed（再導入案内）。ファイル単位の問題は reject。
-  `TORCH_HOME` はエンジンフォルダ内を指し、モデルは同梱の
-  `hub/checkpoints/model.pt` だけを読む。欠落時にダウンロードへは
-  落ちない。
+  `TORCH_HOME` はエンジンフォルダ内を指し、モデルは bootstrap が
+  展開した `hub/checkpoints/model.pt` だけを読む。欠落時に
+  ダウンロードへは落ちない。
 - 推定部品: `precision.py` / `align_mms.py` / `praat_refine.py` /
   `cv_edge.py` と共通部品 `segment.py` / `features.py` / `breath.py` /
   `parser.py` / `phones.py` / `spans.py` / `wavload.py` は本体
@@ -45,12 +49,15 @@ MMS の強制アライメントと Praat（Parselmouth）で音素の区間を�
 ## ランタイムとモデル（リポジトリに入れない）
 
 `python.zip`（torch / torchaudio / Parselmouth 入り埋め込み Python）と
-`hub/checkpoints/model.pt`（MMS モデル、約 1.2GB）はリポジトリに
-入れない（`.gitignore` 済み）。`runtime/` は初回起動時の展開先。
+`hub/checkpoints/model.pt.xz`（MMS モデルを無損失圧縮したもの）は
+リポジトリに入れない（`.gitignore` 済み）。`runtime/` と
+`hub/checkpoints/model.pt` は初回起動時の展開先。
 
 用意と `.otcex` 梱包は `../scripts/build_mms_praat_engine.ps1` が行う
-（埋め込み Python 取得 → 依存インストール → `python.zip` 化、モデル
-取得 → `hub/checkpoints/` 配置、ライセンス同梱チェック、展開後
+（埋め込み Python 取得 → 依存インストール → import テスト →
+推論に不要な部品の間引き → import テスト再実行 → ZIP_LZMA で
+`python.zip` 化、モデル取得 → SHA256 照合 → raw xz で
+`model.pt.xz` 化、ライセンス同梱チェック、展開後
 2GiB・エントリ数 2000 件の上限チェック、最上位
 `otocetera.mms.praat/` 1 フォルダの `.otcex` 化。`LICENSE` /
 `NOTICE` / 生成する `THIRD_PARTY_NOTICES.txt` も同梱する）。
@@ -71,7 +78,10 @@ numpy / soundfile / praat-parselmouth は旧梱包では下限のみだったた
 （`dl.fbaipublicfiles.com/mms/torchaudio/ctc_alignment_mling_uroman/model.pt`）
 からビルド時に取得する。取得した `model.pt` は、ビルド
 スクリプトに固定した SHA256 と照合し、一致しない場合は
-ビルドを失敗させる。
+ビルドを失敗させる。照合後に raw xz（preset 6）で
+`model.pt.xz` へ圧縮して梱包し、bootstrap が初回起動時に
+展開してサイズと SHA256 を再検証する。展開後の `model.pt` は
+配布元のファイルとビット一致する。
 
 ## ライセンス
 

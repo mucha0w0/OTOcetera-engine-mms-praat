@@ -13,11 +13,14 @@ present before packaging. The .otcex package also carries a
 generated THIRD_PARTY_NOTICES.txt with the model attribution
 and the model file's SHA256.
 
-MMS model weights (hub/checkpoints/model.pt in the .otcex)
-----------------------------------------------------------
+MMS model weights (hub/checkpoints/model.pt.xz in the .otcex)
+--------------------------------------------------------------
 Massively Multilingual Speech (MMS) forced-alignment model
 weights, as packaged by torchaudio (MMS_FA bundle), fetched
-from the torchaudio distribution point at build time.
+from the torchaudio distribution point at build time. The
+weights are bundled losslessly compressed (xz) and expanded
+to hub/checkpoints/model.pt on first run; the expanded file
+is bit-identical to the distributed model.pt.
 Pratap et al., "Scaling Speech Technology to 1,000+ Languages",
 2023.
 Licensed under the Creative Commons Attribution-NonCommercial

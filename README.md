@@ -14,7 +14,7 @@ import しません。他のエンジンと同等に選んで使えます
 
 1. [Releases](https://github.com/mucha0w0/OTOcetera-engine-mms-praat/releases)
    から `otocetera.mms.praat.otcex` をダウンロードします
-   （約 1.2GB のモデルとランタイムを含むため、ファイルは大きめです）。
+   （モデルとランタイムを含むため、ファイルは約 1.2GB あります）。
 2. OTOcetera の画面へ `.otcex` ファイルをドロップして導入します。
    手動で入れる場合は、`.otcex`（zip）を展開して出てくる
    `otocetera.mms.praat` フォルダを、本体のデータフォルダ内の
@@ -23,7 +23,9 @@ import しません。他のエンジンと同等に選んで使えます
    ドロップ導入と手動展開は等価です。
 3. エンジン一覧から「MMS+Praat式エンジン」を選んで解析します。
    初回起動時に同梱ランタイムをエンジンフォルダ内の `runtime/`
-   へ展開するため、初回だけ少し時間がかかります。
+   へ、同梱モデル（`model.pt.xz`、無損失圧縮）を `model.pt` へ
+   展開するため、初回だけ少し時間がかかります。展開後のモデルは
+   配布元のファイルとビット一致します（SHA256 で検証）。
 
 対応する本体は、エンジン API（apiVersion 1）に対応した
 OTOcetera です。旧エンジン（id `mms.praat`、旧形式の
@@ -32,8 +34,8 @@ OTOcetera です。旧エンジン（id `mms.praat`、旧形式の
 `.otcex` を導入し直してください。
 
 更新するときは、新しい `.otcex` をドロップして置き換えます
-（展開済みランタイムは置き換えで消え、次回起動時に再展開
-されます）。
+（展開済みランタイムとモデルは置き換えで消え、次回起動時に
+再展開されます）。
 
 ## 構成
 
@@ -49,8 +51,9 @@ tests/      入口・ブートストラップのテストと、旧 precision 経
 ```
 
 `python.zip`（torch / torchaudio / Parselmouth 入り埋め込み
-Python）と MMS モデル（`hub/checkpoints/model.pt`）は
-リポジトリに入れず、ビルド時に取得して `.otcex` へ同梱します。
+Python）と MMS モデル（`hub/checkpoints/model.pt.xz`）は
+リポジトリに入れず、ビルド時に取得・圧縮して `.otcex` へ
+同梱します。
 
 ## ビルドとリリース
 
@@ -65,7 +68,7 @@ powershell -File scripts\build_mms_praat_engine.ps1
 `-PrepareEngineDir` を付けます。
 
 リリースは、`engine/manifest.json` の `version` と一致する
-`v<version>` タグ（例: `v1.0.0`）を push すると、GitHub Actions
+`v<version>` タグ（例: `v1.1.0`）を push すると、GitHub Actions
 （windows ランナー）がビルドして `.otcex` を Release へ
 添付します。version とタグが一致しないとワークフローは失敗します。
 

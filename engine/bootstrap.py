@@ -2,8 +2,12 @@
 
 本体の標準ランタイム（manifest の ``{python}``）で起動され、同梱の
 ``python.zip``（torch / torchaudio / Parselmouth 入り埋め込み Python）を
-初回だけ ``runtime/`` へ展開してから、その Python で ``engine.py`` を
-子プロセス起動し、stdin / stdout を行単位で素通し中継する。
+初回だけ ``runtime/`` へ展開し、同梱モデル
+``hub/checkpoints/model.pt.xz`` も初回だけ ``model.pt`` へ展開してから、
+その Python で ``engine.py`` を子プロセス起動し、stdin / stdout を
+行単位で素通し中継する。モデルは無損失圧縮（xz）で梱包されており、
+展開後の ``model.pt`` は配布元のファイルとビット一致する
+（サイズと SHA256 で検証する）。
 
 展開済みの ``runtime/python.exe`` は導入時の検証（zip 内に実在する
 ファイルしか ``command`` 先頭に書けない）を通らないため、この起動役が
@@ -22,7 +26,9 @@ import・モデル読み込みのどこで時間がかかっても打ち切ら�
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
+import lzma
 import os
 import shutil
 import signal
@@ -40,6 +46,15 @@ ENGINE_DIR = Path(__file__).resolve().parent
 _RUNTIME_NAME = "runtime"
 _ARCHIVE_NAME = "python.zip"
 _EXE_NAME = "python.exe"
+# 同梱モデルは hub/checkpoints/model.pt.xz（raw xz）で梱包され、
+# 初回起動時に model.pt へ展開される。展開後のサイズと SHA256 は
+# 配布元 model.pt の固定値で、ビルドスクリプト
+# （scripts/build_mms_praat_engine.ps1）の $ModelSha256 と揃えること。
+# モデルを更新するときは両方を更新する。
+_MODEL_ARCHIVE = Path("hub") / "checkpoints" / "model.pt.xz"
+_MODEL_FILE = Path("hub") / "checkpoints" / "model.pt"
+_MODEL_SIZE = 1_262_047_414
+_MODEL_SHA256 = "20ef12963ab4924bef49ac4fc7f58ad5da2ee43b2c11bc8c853c9b90ecdbc680"
 # 展開ロックがこの秒数更新されなければ、持ち主は死んだものとして奪う。
 _LOCK_STALE_SECONDS = 120.0
 _LOCK_WAIT_SECONDS = 900.0
@@ -55,7 +70,7 @@ _STARTED = time.monotonic()
 
 
 class BootstrapError(Exception):
-    """ランタイムを用意できない（python.zip 欠落・破損など）。"""
+    """ランタイム・モデルを用意できない（同梱物の欠落・破損など）。"""
 
 
 class _EngineLog:
@@ -334,6 +349,77 @@ def prepare_runtime(root: Path) -> Path:
         lock.release()
 
 
+def prepare_model(root: Path) -> Path:
+    """model.pt.xz を model.pt へ展開し、そのパスを返す。
+
+    展開済み（正しいサイズの model.pt がある）なら再利用し、毎回の
+    SHA256 計算はしない。展開は一時ファイルへ行い、サイズと
+    SHA256 が固定値と一致してから rename するので、途中終了や
+    破損で壊れた model.pt が残らない。
+    """
+    root = root.resolve()
+    model = root / _MODEL_FILE
+    if model.is_file() and model.stat().st_size == _MODEL_SIZE:
+        return model
+    archive = root / _MODEL_ARCHIVE
+    if not archive.is_file():
+        raise BootstrapError(
+            "同梱モデル（hub/checkpoints/model.pt.xz）が見つかりません。"
+            "エンジンを再導入してください。"
+        )
+
+    lock = _ExtractLock(root)
+    lock.acquire()
+    tmp: Path | None = None
+    try:
+        # ロック待ちのあいだに他プロセスが展開を終えているかもしれない。
+        if model.is_file() and model.stat().st_size == _MODEL_SIZE:
+            return model
+        model.parent.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(
+            prefix=".model-tmp-", dir=model.parent, delete=False
+        )
+        tmp = Path(handle.name)
+        digest = hashlib.sha256()
+        done = 0
+        last_report = 0.0
+        _log("モデルを展開しています（初回のみ）")
+        try:
+            with handle, lzma.open(archive, "rb") as src:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    done += len(chunk)
+                    if done > _MODEL_SIZE:
+                        raise ValueError("expanded model is larger than expected")
+                    handle.write(chunk)
+                    digest.update(chunk)
+                    lock.touch()
+                    now = time.monotonic()
+                    if now - last_report >= 2.0:
+                        last_report = now
+                        _log(f"モデルを展開しています（{done * 100 // _MODEL_SIZE}%）")
+        except Exception as error:
+            raise BootstrapError(
+                "同梱モデル（model.pt.xz）を展開できませんでした。"
+                "エンジンを再導入してください。"
+            ) from error
+        if done != _MODEL_SIZE or digest.hexdigest() != _MODEL_SHA256:
+            raise BootstrapError(
+                "同梱モデルの検証に失敗しました（サイズまたは SHA256 が"
+                "想定と違います）。エンジンを再導入してください。"
+            )
+        os.replace(tmp, model)
+        tmp = None
+        _log("モデルの展開が終わりました")
+        return model
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        lock.release()
+
+
 def _child_env(root: Path) -> dict[str, str]:
     env = os.environ.copy()
     # 本体は PYTHONPATH を渡さない。エンジンフォルダ内のモジュール
@@ -476,6 +562,7 @@ def main(root: Path = ENGINE_DIR) -> int:
 def _run(root: Path, ready_seen: threading.Event) -> int:
     try:
         exe = prepare_runtime(root)
+        prepare_model(root)
     except BootstrapError as error:
         return _fail(str(error))
     except Exception:

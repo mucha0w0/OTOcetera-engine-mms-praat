@@ -8,9 +8,11 @@ manifest の形、入口プロトコルの往復（偽の解析部）、ブー�
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
+import lzma
 import subprocess
 import sys
 import tempfile
@@ -50,7 +52,7 @@ class ManifestTest(unittest.TestCase):
         manifest = json.loads((ENGINE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["id"], "otocetera.mms.praat")
         self.assertEqual(manifest["title"], "MMS+Praat式エンジン")
-        self.assertEqual(manifest["version"], "1.0.0")
+        self.assertEqual(manifest["version"], "1.1.0")
         self.assertEqual(manifest["kind"], "engine")
         self.assertEqual(manifest["apiVersion"], 1)
         self.assertEqual(manifest["command"], ["{python}", "bootstrap.py"])
@@ -160,6 +162,22 @@ class PrepareRuntimeTest(unittest.TestCase):
             with self.assertRaises(bootstrap.BootstrapError):
                 bootstrap.prepare_runtime(Path(tmp))
 
+    def test_lzma_archive_extracts(self) -> None:
+        # python.zip は ZIP_LZMA で梱包される。zipfile 展開で読めること。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with zipfile.ZipFile(
+                root / "python.zip", "w", compression=zipfile.ZIP_LZMA
+            ) as handle:
+                handle.writestr("python.exe", b"exe")
+                handle.writestr("Lib/site-packages/x.py", b"x" * 10000)
+            exe = bootstrap.prepare_runtime(root)
+            self.assertTrue(exe.is_file())
+            self.assertEqual(
+                (root / "runtime" / "Lib" / "site-packages" / "x.py").read_bytes(),
+                b"x" * 10000,
+            )
+
     def test_zip_slip_rejected(self) -> None:
         for name in ("../evil.txt", "a/../../evil.txt", "/abs.txt", "C:/evil.txt"):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
@@ -201,6 +219,89 @@ class PrepareRuntimeTest(unittest.TestCase):
                 bootstrap.prepare_runtime(root)
             self.assertFalse((root / "runtime").exists())
             self.assertEqual([p.name for p in root.iterdir() if p.name.startswith(".runtime")], [])
+
+
+def _make_model_archive(root: Path, payload: bytes) -> Path:
+    checkpoints = root / "hub" / "checkpoints"
+    checkpoints.mkdir(parents=True, exist_ok=True)
+    archive = checkpoints / "model.pt.xz"
+    archive.write_bytes(lzma.compress(payload, preset=6))
+    return archive
+
+
+class PrepareModelTest(unittest.TestCase):
+    def _patched(self, payload: bytes):
+        return (
+            mock.patch.object(bootstrap, "_MODEL_SIZE", len(payload)),
+            mock.patch.object(
+                bootstrap, "_MODEL_SHA256", hashlib.sha256(payload).hexdigest()
+            ),
+        )
+
+    def test_extract_and_reuse(self) -> None:
+        payload = b"fake-model-weights" * 1000
+        size_patch, sha_patch = self._patched(payload)
+        with tempfile.TemporaryDirectory() as tmp, size_patch, sha_patch:
+            root = Path(tmp)
+            archive = _make_model_archive(root, payload)
+            model = bootstrap.prepare_model(root)
+            self.assertEqual(model.resolve(), (root / "hub" / "checkpoints" / "model.pt").resolve())
+            self.assertEqual(model.read_bytes(), payload)
+            self.assertEqual(
+                hashlib.sha256(model.read_bytes()).hexdigest(),
+                hashlib.sha256(payload).hexdigest(),
+            )
+            # 展開済みは再利用する（model.pt.xz を消しても通る）。
+            archive.unlink()
+            self.assertEqual(bootstrap.prepare_model(root).resolve(), model.resolve())
+            # 一時ファイルやロックが残っていない。
+            checkpoints = root / "hub" / "checkpoints"
+            self.assertEqual([p.name for p in checkpoints.iterdir() if p.name.startswith(".model")], [])
+            self.assertEqual([p.name for p in root.iterdir() if p.name.startswith(".runtime")], [])
+
+    def test_wrong_size_model_is_replaced(self) -> None:
+        payload = b"new-model" * 100
+        size_patch, sha_patch = self._patched(payload)
+        with tempfile.TemporaryDirectory() as tmp, size_patch, sha_patch:
+            root = Path(tmp)
+            _make_model_archive(root, payload)
+            checkpoints = root / "hub" / "checkpoints"
+            (checkpoints / "model.pt").write_bytes(b"old")
+            model = bootstrap.prepare_model(root)
+            self.assertEqual(model.read_bytes(), payload)
+
+    def test_sha_mismatch_fails_cleanly(self) -> None:
+        payload = b"fake-model-weights" * 100
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(bootstrap, "_MODEL_SIZE", len(payload)),
+            mock.patch.object(bootstrap, "_MODEL_SHA256", "0" * 64),
+        ):
+            root = Path(tmp)
+            _make_model_archive(root, payload)
+            with self.assertRaises(bootstrap.BootstrapError):
+                bootstrap.prepare_model(root)
+            checkpoints = root / "hub" / "checkpoints"
+            self.assertFalse((checkpoints / "model.pt").exists())
+            self.assertEqual([p.name for p in checkpoints.iterdir() if p.name.startswith(".model")], [])
+
+    def test_missing_archive_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(bootstrap.BootstrapError):
+                bootstrap.prepare_model(Path(tmp))
+
+    def test_broken_archive_fails_cleanly(self) -> None:
+        payload = b"fake-model-weights" * 100
+        size_patch, sha_patch = self._patched(payload)
+        with tempfile.TemporaryDirectory() as tmp, size_patch, sha_patch:
+            root = Path(tmp)
+            checkpoints = root / "hub" / "checkpoints"
+            checkpoints.mkdir(parents=True)
+            (checkpoints / "model.pt.xz").write_bytes(b"not xz at all")
+            with self.assertRaises(bootstrap.BootstrapError):
+                bootstrap.prepare_model(root)
+            self.assertFalse((checkpoints / "model.pt").exists())
+            self.assertEqual([p.name for p in checkpoints.iterdir() if p.name.startswith(".model")], [])
 
 
 class EofWatcherTest(unittest.TestCase):
