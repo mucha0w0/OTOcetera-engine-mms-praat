@@ -69,9 +69,9 @@ numpy / soundfile / praat-parselmouth は旧梱包では下限のみだったた
 
 モデルは torchaudio `MMS_FA` の配布元
 （`dl.fbaipublicfiles.com/mms/torchaudio/ctc_alignment_mling_uroman/model.pt`）
-からビルド時に取得する。モデルの SHA256 固定は宿題として
-ビルドスクリプトに明記してある（固定するまではサイズ下限
-チェックのみ）。
+からビルド時に取得する。取得した `model.pt` は、ビルド
+スクリプトに固定した SHA256 と照合し、一致しない場合は
+ビルドを失敗させる。
 
 ## ライセンス
 
