@@ -14,7 +14,7 @@ import しません。他のエンジンと同等に選んで使えます
 
 1. [Releases](https://github.com/mucha0w0/OTOcetera-engine-mms-praat/releases)
    から `otocetera.mms.praat.otcex` をダウンロードします
-   （モデルとランタイムを含むため、ファイルは約 1.2GB あります）。
+   （モデルとランタイムを含むため、ファイルは約 650MB あります）。
 2. OTOcetera の画面へ `.otcex` ファイルをドロップして導入します。
    手動で入れる場合は、`.otcex`（zip）を展開して出てくる
    `otocetera.mms.praat` フォルダを、本体のデータフォルダ内の
