@@ -19,7 +19,7 @@ AIエージェント向けの作業ルールです。人間向けの概要・導
 | パス | 役割 |
 | --- | --- |
 | `engine/` | `.otcex` の中身一式。梱包時に最上位 `otocetera.mms.praat/` として畳まれる。`manifest.json`（id `otocetera.mms.praat`、apiVersion 1、`command: ["{python}", "bootstrap.py"]`）、`bootstrap.py`（標準ライブラリのみ）、`engine.py`（JSON 行プロトコル入口）、推定部品モジュール |
-| `scripts/build_mms_praat_engine.ps1` | 埋め込み Python・依存・モデル取得、`python.zip` 化、ライセンス同梱チェック、上限チェック、`.otcex` 梱包。依存の版固定はここ |
+| `scripts/build_mms_praat_engine.ps1` | 埋め込み Python・依存・モデル取得、ランタイム間引きと ZIP_LZMA での `python.zip` 化、モデルの raw xz 化（`model.pt.xz`）、ライセンス同梱チェック、上限チェック、`.otcex` 梱包。依存の版固定はここ |
 | `tests/` | 入口・ブートストラップのテスト（torch 不要）と、旧 precision 経路との等価性テスト（本体チェックアウトと実 WAV が要る。無い環境では skip） |
 | `.github/workflows/release.yml` | `v*` タグで windows ランナーにてビルドし、`.otcex` を Release へ添付。manifest version とタグの一致チェック付き |
 
@@ -89,7 +89,8 @@ powershell -File scripts\build_mms_praat_engine.ps1
 
 - 作った `dist\otocetera.mms.praat.otcex` を本体へドロップ導入し、
   エンジン一覧に出ること、選択してフォルダ解析が通ること、初回
-  （展開あり）と2回目（展開済み）の起動時間、進捗表示、
-  キャンセル、削除・再導入を確認してもらう。
+  （ランタイムとモデルの展開あり）と2回目（展開済み）の起動時間、
+  進捗表示、キャンセル、削除・再導入を確認してもらう。
+  `.otcex` のファイルサイズも確認してもらう（約 1.2GB が目安）。
 - リリース確認はタグ push 後、Actions の完走と Release の
   `.otcex` をダウンロード→ドロップ導入→解析まで通ること。

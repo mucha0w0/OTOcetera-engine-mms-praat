@@ -14,7 +14,8 @@ _BUNDLE = None
 _MODEL = None
 _ALIGNER = None
 _TOKENIZER = None
-# torch.hub が落とす model.pt。途中までの .partial はこれより小さい。
+# bootstrap が model.pt.xz から展開する model.pt。途中までの
+# ファイルはこれより小さい（展開は検証後に rename される）。
 _MIN_CHECKPOINT_BYTES = 1_000_000_000
 _CHECKPOINT_NAME = "model.pt"
 
@@ -57,7 +58,8 @@ def bundled_model_ready() -> bool:
 def load_model() -> None:
     """同梱モデルを読み込む。無ければダウンロードせず失敗させる。
 
-    モデルは .otcex に同梱される前提（hub/checkpoints/model.pt）。
+    モデルは .otcex に model.pt.xz として同梱され、bootstrap が
+    初回起動時に hub/checkpoints/model.pt へ展開する前提。
     旧配置の探索や自動ダウンロードは行わない。欠落・破損は
     エンジン側で failed（再導入案内）として扱う。
     """

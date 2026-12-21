@@ -46,8 +46,9 @@ python.exe をフルパスで指定する。）
 - OTOCETERA_MMS_EQUIV_TIMEOUT: 任意。子プロセス全体の制限秒（既定 1800）。
 
 前提: 旧経路・新エンジンとも Parselmouth あり（breath の Praat 経路を
-両側で揃える）。モデルは新エンジン同梱の hub/checkpoints/model.pt を
-両経路で共有する（TORCH_HOME をエンジンフォルダへ向ける）。
+両側で揃える）。モデルは新エンジン同梱の model.pt.xz を展開した
+hub/checkpoints/model.pt を両経路で共有する（TORCH_HOME を
+エンジンフォルダへ向ける）。
 """
 
 from __future__ import annotations
@@ -108,9 +109,9 @@ def _skip_reason() -> str | None:
             __import__(module)
         except Exception:
             return f"{module} が無い環境"
-    model = ENGINE_DIR / "hub" / "checkpoints" / "model.pt"
-    if not model.is_file():
-        return f"同梱モデルが無い: {model}（scripts/build_mms_praat_engine.ps1 で用意する）"
+    checkpoints = ENGINE_DIR / "hub" / "checkpoints"
+    if not (checkpoints / "model.pt").is_file() and not (checkpoints / "model.pt.xz").is_file():
+        return f"同梱モデルが無い: {checkpoints}（scripts/build_mms_praat_engine.ps1 で用意する）"
     if not (ENGINE_DIR / "runtime" / "python.exe").is_file() and not (ENGINE_DIR / "python.zip").is_file():
         return f"同梱ランタイムが無い: {ENGINE_DIR}（scripts/build_mms_praat_engine.ps1 で用意する）"
     return None
@@ -255,6 +256,15 @@ class _EngineProcess:
 @unittest.skipIf(_skip_reason() is not None, _skip_reason() or "")
 class MmsPraatEquivalenceTest(unittest.TestCase):
     def test_matches_old_precision_path(self) -> None:
+        # 旧経路は展開済み model.pt を読むため、先に bootstrap の
+        # 展開を通す（展開済みなら再利用される）。
+        spec = importlib.util.spec_from_file_location(
+            "bootstrap", ENGINE_DIR / "bootstrap.py"
+        )
+        assert spec is not None and spec.loader is not None
+        bootstrap = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bootstrap)
+        bootstrap.prepare_model(ENGINE_DIR)
         # 旧経路も同梱モデルを読むよう、import 前に TORCH_HOME を向ける。
         os.environ["TORCH_HOME"] = str(ENGINE_DIR)
         from otocetera.precision import warmup
