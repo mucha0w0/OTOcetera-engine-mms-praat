@@ -1,8 +1,5 @@
 # v<version> タグで .otcex をビルドし、GitHub Release へ添付する。
 # engine/manifest.json の version とタグが一致しない場合は失敗する。
-#
-# 注意: このファイルは Muse の GitHub App では push できない（403）。
-# ユーザーの PC 経由または GitHub Web UI でコミットすること。
 name: Release
 
 on:
@@ -39,8 +36,6 @@ jobs:
       # ランタイム（python.zip）とモデル（約1.2GB）の取得をキャッシュする。
       # キーはビルドスクリプトと engine/ の内容で決まるため、依存の版や
       # モデル取得元を変えたらキャッシュは作り直される。
-      # TODO: モデル SHA256 をビルドスクリプトへ固定したら、キャッシュキーにも
-      # そのハッシュが含まれることを確認する（スクリプトのハッシュで足りる）。
       - name: Cache runtime and model
         uses: actions/cache@v4
         with:
